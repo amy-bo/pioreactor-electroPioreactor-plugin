@@ -318,10 +318,10 @@ class TestResetToDefaults:
         # The numeric/value settings need persist=True: without it,
         # BackgroundJob._clear_caches publishes None to each retained MQTT topic
         # on shutdown, leaving the Advanced modal showing stale values until
-        # hard-refresh. reset_to_defaults is the deliberate exception (a
-        # momentary action, not a stored value) and is persist=False.
+        # hard-refresh. reset_to_defaults and continuous_sparge are the deliberate
+        # exceptions (momentary actions, not stored values) and are persist=False.
         for setting, props in ElectroPioreactor.published_settings.items():
-            if setting == "reset_to_defaults":
+            if setting in ("reset_to_defaults", "continuous_sparge"):
                 assert props.get("persist") is False
                 continue
             assert props.get("persist") is True, (
@@ -995,3 +995,199 @@ class TestElectrolysisPersistence:
         assert job._electrolysis_on_timer is None
         assert job._electrolysis_off_timer is None
         assert job._electrolysis_od_resume_timer is None
+
+
+# ── continuous sparge ────────────────────────────────────────────────────────────
+
+class TestContinuousSparge:
+    def test_is_published_settable_and_not_persisted(self):
+        # Must be published or the dispatcher drops the UI `set`; persist=False
+        # so a retained True can't reopen the solenoid on every job restart.
+        props = ElectroPioreactor.published_settings.get("continuous_sparge")
+        assert props is not None
+        assert props["datatype"] == "boolean"
+        assert props["settable"] is True
+        assert props["persist"] is False
+
+    def test_starts_off(self, job):
+        assert job.continuous_sparge is False
+
+    def test_on_opens_solenoid_and_arms_safety_timer(self, job):
+        with patch("threading.Timer") as T:
+            job.set_continuous_sparge(True)
+        job._pwm.change_duty_cycle.assert_called_with(100.0)
+        assert job.continuous_sparge is True
+        # Default safety maximum: 600 s (10 min), firing _end_continuous_sparge.
+        assert T.call_args[0][0] == 600.0
+        assert T.call_args[0][1] == job._end_continuous_sparge
+        assert job._continuous_sparge_timer is T.return_value
+
+    def test_safety_maximum_comes_from_config(self, job):
+        from conftest import _mock_config
+        orig = _mock_config.getfloat.side_effect
+        _mock_config.getfloat.side_effect = (
+            lambda section, key, **kw: 150.0 if key == "continuous_sparge_max_seconds"
+            else orig(section, key, **kw)
+        )
+        try:
+            with patch("threading.Timer") as T:
+                job.set_continuous_sparge(True)
+        finally:
+            _mock_config.getfloat.side_effect = orig
+        assert T.call_args[0][0] == 150.0
+
+    def test_invalid_safety_maximum_falls_back_to_default(self, job):
+        from conftest import _mock_config
+        orig = _mock_config.getfloat.side_effect
+        _mock_config.getfloat.side_effect = (
+            lambda section, key, **kw: -1.0 if key == "continuous_sparge_max_seconds"
+            else orig(section, key, **kw)
+        )
+        try:
+            with patch("threading.Timer") as T:
+                job.set_continuous_sparge(True)
+        finally:
+            _mock_config.getfloat.side_effect = orig
+        assert T.call_args[0][0] == 600.0
+        job.logger.warning.assert_called()
+
+    def test_off_closes_solenoid_and_reschedules_sparge(self, job):
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+            safety = job._continuous_sparge_timer
+            job._pwm.reset_mock()
+            job.set_continuous_sparge(False)
+        job._pwm.change_duty_cycle.assert_called_with(0.0)
+        safety.cancel.assert_called_once()
+        assert job._continuous_sparge_timer is None
+        assert job.continuous_sparge is False
+        assert job._sparge_timer is not None  # schedule re-armed
+
+    def test_safety_maximum_closes_and_publishes_false(self, job):
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+            job._pwm.reset_mock()
+            job._end_continuous_sparge("safety maximum reached")  # the timer's callback
+        job._pwm.change_duty_cycle.assert_called_with(0.0)
+        assert job.continuous_sparge is False
+
+    def test_second_on_is_ignored(self, job):
+        with patch("threading.Timer") as T:
+            job.set_continuous_sparge(True)
+            T.reset_mock()
+            job.set_continuous_sparge(True)
+        T.assert_not_called()  # safety timer not restarted
+        assert job.continuous_sparge is True
+
+    def test_off_when_already_off_is_noop(self, job):
+        job.set_continuous_sparge(False)
+        job._pwm.change_duty_cycle.assert_not_called()
+        assert job.continuous_sparge is False
+
+    def test_refused_when_not_ready(self, job):
+        job.state = job.SLEEPING
+        job.set_continuous_sparge(True)
+        job._pwm.change_duty_cycle.assert_not_called()
+        assert job.continuous_sparge is False
+        job.logger.warning.assert_called()
+
+    def test_pauses_sparge_schedule(self, job):
+        sparge = MagicMock()
+        job._sparge_timer = sparge
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+        sparge.cancel.assert_called_once()
+        assert job._sparge_timer is None
+        # A sparge that fires anyway (raced timer) must not run.
+        job._pwm.reset_mock()
+        job._begin_sparge()
+        job._pwm.change_duty_cycle.assert_not_called()
+        assert job._is_sparging is False
+
+    def test_interval_change_does_not_rearm_sparge_while_on(self, job):
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+            job.set_sparge_interval_minutes(5.0)
+        assert job._sparge_timer is None
+
+    def test_takes_over_in_flight_sparge(self, job):
+        # The in-flight sparge's close timer must not shut the solenoid under
+        # Continuous sparge, and electrolysis gets its LED back.
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job._begin_sparge()
+            stop = job._stop_timer
+            led_intensity.reset_mock()
+            job.set_continuous_sparge(True)
+        stop.cancel.assert_called_once()
+        assert job._stop_timer is None
+        assert job._is_sparging is False
+        led_intensity.assert_called_with(
+            {"D": job.electrolysis_power}, unit="unit", experiment="exp",
+            pubsub_client=job.pub_client,
+        )
+
+    def test_electrolysis_keeps_running(self, job):
+        assert job._electrolysis_on is True
+        off_timer = job._electrolysis_off_timer
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+        assert job._electrolysis_on is True
+        assert job._electrolysis_off_timer is off_timer  # cycle untouched
+        led_intensity.assert_not_called()  # LED not switched off
+
+    def test_pauses_and_resumes_od(self, job):
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+            assert _od_state_payloads()[-1] == "sleeping"
+            job.set_continuous_sparge(False)
+        assert _od_state_payloads()[-1] == "ready"
+        assert not job._od_pausers
+
+    def test_job_stop_closes_solenoid(self, job):
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+        safety = job._continuous_sparge_timer
+        job._pwm.reset_mock()
+        job.on_ready_to_sleeping()
+        job._pwm.change_duty_cycle.assert_called_with(0.0)
+        safety.cancel.assert_called_once()
+        assert job.continuous_sparge is False
+
+    def test_disconnect_closes_solenoid(self, job):
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job.set_continuous_sparge(True)
+        safety = job._continuous_sparge_timer
+        job._pwm.reset_mock()
+        job.on_disconnected()
+        job._pwm.change_duty_cycle.assert_called_with(0.0)
+        safety.cancel.assert_called_once()
+        assert job.continuous_sparge is False
+
+    def test_cancel_timers_includes_continuous_sparge_timer(self, job):
+        t = MagicMock()
+        job._continuous_sparge_timer = t
+        job._cancel_timers()
+        t.cancel.assert_called_once()
+        assert job._continuous_sparge_timer is None
+
+    def test_set_via_dispatcher(self, job):
+        from types import SimpleNamespace
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            job._set_attr_from_message(SimpleNamespace(
+                topic="pioreactor/unit/exp/electropioreactor/continuous_sparge/set",
+                payload=b"true",
+            ))
+            assert job.continuous_sparge is True
+            job._set_attr_from_message(SimpleNamespace(
+                topic="pioreactor/unit/exp/electropioreactor/continuous_sparge/set",
+                payload=b"false",
+            ))
+        assert job.continuous_sparge is False
+        job._pwm.change_duty_cycle.assert_called_with(0.0)
+
+    def test_safety_maximum_in_shipped_config(self):
+        import configparser, pathlib
+        import pioreactor_electropioreactor_plugin as pkg
+        cp = configparser.ConfigParser()
+        cp.read(pathlib.Path(pkg.__file__).parent / "additional_config.ini")
+        assert cp["electropioreactor.config"]["continuous_sparge_max_seconds"] == "600.0"

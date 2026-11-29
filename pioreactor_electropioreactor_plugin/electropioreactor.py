@@ -20,7 +20,7 @@ from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
 
 __plugin_summary__ = "Electrolysis and CO₂ sparging control for electroPioreactors"
-__plugin_version__ = "0.7.4"
+__plugin_version__ = "0.7.5"
 __plugin_name__ = "electroPioreactor"
 __plugin_author__ = "Martin Currie"
 __plugin_homepage__ = "https://github.com/amy-bo/pioreactor-electroPioreactor-plugin"
@@ -35,6 +35,11 @@ _VALID_LED_CHANNELS = ("A", "B", "C", "D")
 # and only resumed once all have released. See ElectroPioreactor._od_pausers.
 _OD_PAUSE_SPARGE = "sparge"
 _OD_PAUSE_ELECTROLYSIS = "electrolysis"
+_OD_PAUSE_CONTINUOUS_SPARGE = "continuous_sparge"
+
+# Safety maximum for "10 min Continuous Sparge": the solenoid closes itself
+# after this long (10 min) unless [electropioreactor.config] continuous_sparge_max_seconds says otherwise.
+_DEFAULT_CONTINUOUS_SPARGE_MAX_SECONDS = 600.0
 
 
 def od_pause_window_seconds(on_seconds: float, pause_after_seconds: float) -> float:
@@ -108,6 +113,10 @@ class ElectroPioreactor(BackgroundJob):
         "sparge_interval_minutes": {"datatype": "float", "settable": True, "persist": True},
         "od_pause_after_sparge_seconds": {"datatype": "float", "settable": True, "persist": True},
         "reset_to_defaults": {"datatype": "boolean", "settable": True, "persist": False},
+        # continuous_sparge is a momentary action like reset_to_defaults, and
+        # persist=False for the same reason: a retained True replayed on restart
+        # would open the solenoid by itself shortly after every job start.
+        "continuous_sparge": {"datatype": "boolean", "settable": True, "persist": False},
         # reset_to_defaults IS published (so the dispatcher routes a UI `set` to
         # set_reset_to_defaults) but with persist=False: Pioreactor must NOT
         # retain/replay the last True value on restart, which would fire a reset
@@ -156,6 +165,11 @@ class ElectroPioreactor(BackgroundJob):
         self._electrolysis_od_resume_timer: threading.Timer | None = None
         self._od_never_resumes_warned_for: tuple | None = None
         self.reset_to_defaults = False
+        # "Continuous sparge" state. _continuous_sparge_lock serialises begin/end,
+        # which can race (safety timer thread vs an MQTT `set` False).
+        self.continuous_sparge = False
+        self._continuous_sparge_timer: threading.Timer | None = None
+        self._continuous_sparge_lock = threading.Lock()
 
         # Hardware binding: which LED channel the electrode pair is wired to.
         # Read + validated once at init (raises ValueError on an invalid label,
@@ -239,7 +253,9 @@ class ElectroPioreactor(BackgroundJob):
     def set_sparge_interval_minutes(self, value: float) -> None:
         self.sparge_interval_minutes = self._positive(value, "sparge_interval_minutes")
         self._save_config("sparge_interval_minutes", self.sparge_interval_minutes)
-        if not self._is_sparging:
+        # While Continuous sparge is on the sparge schedule is paused; turning it
+        # off re-arms the schedule.
+        if not self._is_sparging and not self.continuous_sparge:
             self._schedule_next_sparge()
 
     def set_od_pause_after_sparge_seconds(self, value: float) -> None:
@@ -278,6 +294,95 @@ class ElectroPioreactor(BackgroundJob):
         # after applying") matches the in-memory state.
         self.reset_to_defaults = False
 
+    def set_continuous_sparge(self, value: bool) -> None:
+        """"10 min Continuous Sparge": hold the CO₂ solenoid open until turned
+        off, the job stops, or the safety maximum (continuous_sparge_max_seconds,
+        default 600 s) passes. Used to empty the gas line at shutdown: with the
+        cylinder pin closed, the line empties through the solenoid until both
+        regulator gauges read zero, without touching the regulator setting. The
+        sparge schedule is paused meanwhile; electrolysis keeps running."""
+        if not value:
+            if self.continuous_sparge:
+                self._end_continuous_sparge("turned off")
+            return
+        if self.continuous_sparge:
+            self.logger.info("Continuous sparge is already on; request ignored.")
+            return
+        if self.state != self.READY:
+            self.logger.warning(
+                f"Not starting continuous sparge: the job is {self.state}, not ready."
+            )
+            self.continuous_sparge = False
+            return
+        self._begin_continuous_sparge()
+
+    # ── continuous sparge ──────────────────────────────────────────────────────
+
+    def _continuous_sparge_max_seconds(self) -> float:
+        raw = config.getfloat(
+            _CONFIG_SECTION,
+            "continuous_sparge_max_seconds",
+            fallback=_DEFAULT_CONTINUOUS_SPARGE_MAX_SECONDS,
+        )
+        try:
+            return self._positive(raw, "continuous_sparge_max_seconds")
+        except (TypeError, ValueError) as e:
+            self.logger.warning(
+                f"{e}; using {_DEFAULT_CONTINUOUS_SPARGE_MAX_SECONDS:g}s instead."
+            )
+            return _DEFAULT_CONTINUOUS_SPARGE_MAX_SECONDS
+
+    def _begin_continuous_sparge(self) -> None:
+        max_seconds = self._continuous_sparge_max_seconds()
+        with self._continuous_sparge_lock:
+            if self.continuous_sparge:
+                return
+            self.continuous_sparge = True
+
+            # Pause the sparge schedule. A sparge in flight hands the open
+            # solenoid over (its close timer is dropped; its OD-resume timer
+            # still releases the sparge OD owner) and gives the LED back to
+            # electrolysis, which keeps running.
+            was_sparging = self._is_sparging
+            for attr in ("_sparge_timer", "_stop_timer"):
+                timer = getattr(self, attr)
+                if timer is not None:
+                    timer.cancel()
+                    setattr(self, attr, None)
+            self._is_sparging = False
+            if was_sparging and self._electrolysis_on:
+                self._set_led(self.electrolysis_power)
+
+            # Gas flows through the sparger: keep OD off meanwhile.
+            self._pause_od_reading(_OD_PAUSE_CONTINUOUS_SPARGE)
+
+            self._pwm.change_duty_cycle(100.0)
+            self.logger.info(
+                f"Continuous sparge on: solenoid held open (closes itself after "
+                f"{max_seconds:g}s); sparge schedule paused."
+            )
+            self._continuous_sparge_timer = threading.Timer(
+                max_seconds, self._end_continuous_sparge, args=("safety maximum reached",)
+            )
+            self._continuous_sparge_timer.daemon = True
+            self._continuous_sparge_timer.start()
+
+    def _end_continuous_sparge(self, reason: str) -> None:
+        with self._continuous_sparge_lock:
+            if not self.continuous_sparge:
+                return
+            if self._continuous_sparge_timer is not None:
+                self._continuous_sparge_timer.cancel()
+                self._continuous_sparge_timer = None
+            self._safe("close solenoid", self._pwm.change_duty_cycle, 0.0)
+            # Assigning a published setting publishes it, so the UI toggle
+            # flips back to off (as reset_to_defaults does).
+            self.continuous_sparge = False
+            self.logger.info(f"Continuous sparge off ({reason}); solenoid closed.")
+            self._resume_od_reading(_OD_PAUSE_CONTINUOUS_SPARGE)
+            if self.state == self.READY:
+                self._schedule_next_sparge()
+
     # ── sparging cycle ───────────────────────────────────────────────────────
 
     def _schedule_next_sparge(self) -> None:
@@ -290,7 +395,8 @@ class ElectroPioreactor(BackgroundJob):
         self._sparge_timer.start()
 
     def _begin_sparge(self) -> None:
-        if self.state != self.READY:
+        # Continuous sparge owns the solenoid; its end re-arms the schedule.
+        if self.state != self.READY or self.continuous_sparge:
             return
 
         self._is_sparging = True
@@ -532,6 +638,7 @@ class ElectroPioreactor(BackgroundJob):
         super().on_ready_to_sleeping()
         self._is_sparging = False
         self._electrolysis_on = False
+        self.continuous_sparge = False
         # Each step is independently safed: a failure in one (e.g. PWM throws)
         # must not skip the others, otherwise the LED can stay on or od_reading
         # can stay paused.
@@ -551,6 +658,7 @@ class ElectroPioreactor(BackgroundJob):
         super().on_disconnected()
         self._is_sparging = False
         self._electrolysis_on = False
+        self.continuous_sparge = False
         self._safe("cancel timers", self._cancel_timers)
         self._safe("close solenoid", self._pwm.change_duty_cycle, 0.0)
         self._safe("clean up PWM", self._pwm.clean_up)
@@ -602,6 +710,7 @@ class ElectroPioreactor(BackgroundJob):
             "_electrolysis_on_timer",
             "_electrolysis_off_timer",
             "_electrolysis_od_resume_timer",
+            "_continuous_sparge_timer",
         ):
             timer = getattr(self, attr, None)
             if timer is not None:

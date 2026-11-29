@@ -1,5 +1,34 @@
 # electroPioreactor Plugin — Changelog
 
+## v0.7.5 (unreleased) — 10 min Continuous Sparge
+
+**New setting: 10 min Continuous Sparge** (`continuous_sparge`, boolean, settable,
+`persist: False` like `reset_to_defaults`, so a retained `True` never reopens the solenoid
+on restart). While on, the CO₂ solenoid is held open. Its use is emptying the gas line at
+shutdown without touching the regulator setting: close the cylinder pin, turn the
+continuous sparge on until both regulator gauges read zero, then turn it off.
+
+- Turning it off, stopping the job (sleep) or disconnecting closes the solenoid.
+- Safety maximum: it closes itself after `[electropioreactor.config]
+  continuous_sparge_max_seconds` (default 600, i.e. the 10 min in the label; a
+  non-positive or non-finite value falls back to 600 with a warning) and publishes `False`
+  so the UI toggle flips back.
+- The scheduled sparges are paused while it is on and re-armed when it ends; a sparge in
+  flight is taken over (its close timer is dropped). Changing the sparge interval meanwhile
+  does not re-arm the schedule early.
+- Electrolysis keeps running: the per-sparge electrolysis pause is existing sparge
+  behaviour with no stated rationale in `DESIGN-electrolysis-cycling.md`, so it is not
+  extended to the continuous sparge.
+- OD reading is paused while it is on (gas flows through the sparger), under its own
+  OD-pause owner, and resumed when it ends.
+- A second "on" while already on is ignored (logged); "on" while the job is not ready is
+  refused (logged, toggle reset). Start and end are logged.
+- UI: **10 min Continuous Sparge** is the 8th input, after OD Pause After Sparge; Reset to
+  Defaults is 9th.
+- `additional_config.ini`, `scripts/patch-config-ini.py` and the README gain
+  `continuous_sparge_max_seconds=600.0`.
+- Tests: `TestContinuousSparge` (20 tests).
+
 ## v0.7.4 (2026-11-10) — new home; install-flow fixes ported
 
 **New home.** The plugin now lives at <https://github.com/amy-bo/pioreactor-electroPioreactor-plugin>,

@@ -117,6 +117,7 @@ od_pause_after_electrolysis_seconds=5.0
 sparge_duration_seconds=10.0
 sparge_interval_minutes=60.0
 od_pause_after_sparge_seconds=5.0
+continuous_sparge_max_seconds=600.0
 ```
 
 - `led_channel`: LED channel for the electrode pair (A/B/C/D)
@@ -127,6 +128,7 @@ od_pause_after_sparge_seconds=5.0
 - `sparge_duration_seconds`: solenoid open time per cycle (s)
 - `sparge_interval_minutes`: cycle frequency (min)
 - `od_pause_after_sparge_seconds`: OD settle window after sparge ends (s); negative allowed
+- `continuous_sparge_max_seconds`: safety maximum for **10 min Continuous Sparge** (s, > 0): the solenoid closes itself after this long
 
 Keep those descriptions out of `config.ini` itself: `configparser` does not strip inline `;` comments, so a trailing comment becomes part of the value, and a `%` inside one breaks interpolation for the whole file, so every `pio` command on the unit fails at config load.
 
@@ -135,6 +137,8 @@ Change the numeric values on the Pioreactor **Configuration** page, or live in t
 ## Starting the job
 
 In the web interface: open **Activities** on the *Manage* page and start **electroPioreactor**. Every numeric setting can be changed live from **Settings** without restarting.
+
+**Emptying the gas line at shutdown:** close the cylinder pin, turn **10 min Continuous Sparge** on in **Settings** until both regulator gauges read zero, then turn it off (or stop the job). The regulator setting is kept. The solenoid closes itself after 10 minutes (`continuous_sparge_max_seconds`, default 600) in any case.
 
 From the command line:
 
