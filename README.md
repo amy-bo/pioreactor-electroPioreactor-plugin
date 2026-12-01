@@ -100,6 +100,22 @@ For a unit that is already running, or an OS release without boot-partition plug
 
 3. Refresh the unit's web interface: **electroPioreactor** is under **Activities** on the *Manage* page.
 
+### From source
+
+For an unreleased version, or a branch under test. Over SSH on the unit (`ssh pioreactor@<hostname>.local`), as the `pioreactor` user, not under `sudo`:
+
+```bash
+cd ~
+git clone https://github.com/amy-bo/pioreactor-electroPioreactor-plugin.git
+/opt/pioreactor/venv/bin/pip install ./pioreactor-electroPioreactor-plugin/
+/opt/pioreactor/venv/bin/pip show pioreactor-electropioreactor-plugin
+bash pioreactor-electroPioreactor-plugin/scripts/deploy-ui-yaml.sh
+/opt/pioreactor/venv/bin/python pioreactor-electroPioreactor-plugin/scripts/patch-config-ini.py
+sudo systemctl restart lighttpd
+```
+
+If the clone already exists, update it with `git -C pioreactor-electroPioreactor-plugin pull` instead. `pip show` should print the version you expect. Run `deploy-ui-yaml.sh` on every unit that will run the job; run `patch-config-ini.py` on the leader only (`config.ini` is leader-owned), and if workers are already in the cluster, push it out with `pios sync-configs --shared`. A stock image ships `[PWM] 4=waste`: free channel 4 on the **Configuration** page first, or `patch-config-ini.py` refuses and changes nothing.
+
 ## Configuration
 
 Installation sets these defaults:
@@ -178,4 +194,4 @@ When bumping the plugin version, update it in the same commit in:
 - `pioreactor_electropioreactor_plugin/electropioreactor.py` (`__plugin_version__`)
 - `CHANGELOG.md`
 
-Then publish a GitHub release, so the `card-bundle` workflow attaches fresh card bundles with the new wheel.
+Then build the card bundles with `bash card-bundle/make-card-bundles.sh` (from the repository root; output in `dist/`) and attach both zips to a new GitHub release. There is no release workflow yet: the bundles are built and attached by hand.
