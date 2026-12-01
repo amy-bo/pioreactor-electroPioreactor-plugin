@@ -79,6 +79,14 @@ published_settings:
       sparging duration disables OD pausing entirely.
     type: numeric
     display: true
+  - key: continuous_sparge
+    label: 10 min Continuous Sparge
+    description: >
+      Holds the CO₂ solenoid open for up to 10 minutes, or until turned off.
+      To empty the gas line at shutdown: close the cylinder pin first, turn
+      this on until both gauges read zero, then turn it off.
+    type: boolean
+    display: true
   - key: reset_to_defaults
     label: Reset to Defaults
     description: >

@@ -43,6 +43,9 @@ fix: v0.7.0–v0.7.2 re-armed that pause every 60 s so it never expired). Indepe
 paused around each sparge. All numeric settings are
 user-configurable at runtime via the Pioreactor Advanced modal; `led_channel` is a config-only
 hardware binding.
+**10 min Continuous Sparge** (`continuous_sparge`, v0.7.5) holds the solenoid open, pausing the
+sparge schedule, until turned off, the job stops, or `continuous_sparge_max_seconds` (default 600)
+passes; used to empty the gas line at shutdown.
 
 ## Hardware connections
 
