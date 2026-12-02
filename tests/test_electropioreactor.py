@@ -1226,3 +1226,18 @@ class TestPwmPinLookup:
              patch.object(ElectroPioreactor, "_cancel_timers"):
             inst.on_disconnected()  # must not raise AttributeError
         inst.logger.warning.assert_not_called()
+
+    def test_disconnect_skips_close_when_pwm_already_cleaned_up(self, job):
+        # 26.x PWM cleans itself up on SIGTERM/SIGINT before on_disconnected runs.
+        job._pwm.is_cleaned_up = True
+        job.on_disconnected()
+        job._pwm.change_duty_cycle.assert_not_called()
+        job._pwm.clean_up.assert_called_once()
+
+    def test_config_paths_without_dot_pioreactor_env(self, job, monkeypatch):
+        # A `pio run` from an SSH shell has no DOT_PIOREACTOR; this used to raise
+        # KeyError in on_init_to_ready, so the cycle never started.
+        monkeypatch.delenv("DOT_PIOREACTOR", raising=False)
+        paths = job._config_paths()
+        assert paths[-1].name == "unit_config.ini"
+        assert str(paths[-1].parent).endswith(".pioreactor")

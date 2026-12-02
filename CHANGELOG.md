@@ -12,10 +12,18 @@ name 'PWM_TO_PIN' from 'pioreactor.hardware'`. 26.x replaced the `PWM_TO_PIN` co
 - `on_disconnected` no longer raises `AttributeError: ... no attribute '_pwm'` when
   `__init__` failed before the solenoid PWM was created; the LED-off and OD-resume steps
   still run.
+- **Fix:** a `pio run electropioreactor` from an SSH shell (no `DOT_PIOREACTOR` in the
+  environment; the UI sets it) failed in `on_init_to_ready` with `KeyError:
+  'DOT_PIOREACTOR'`, after which the job reported "Started" but the electrolysis cycle and
+  sparge schedule never began. The config directory now falls back to
+  `pioreactor.paths.get_dot_pioreactor_path()`, then `/home/pioreactor/.pioreactor`.
+- On SIGTERM/SIGINT, 26.x's `PWM` closes itself before `on_disconnected` runs; the job no
+  longer tries to close the already-closed solenoid PWM (which logged a "Failed to close
+  solenoid ... PWM is closed" warning on every stop).
 - The other Pioreactor APIs the plugin uses (`PWM`, `led_intensity`, `publish`, `QOS`,
   `JobState`, `BackgroundJob`, `config`/`ConfigParserMod`, `whoami`) were checked against
   26.13.0 and are unchanged.
-- Tests: `TestPwmPinLookup` (3 tests).
+- Tests: `TestPwmPinLookup` (5 tests).
 
 ## v0.7.5 (unreleased) — 10 min Continuous Sparge
 

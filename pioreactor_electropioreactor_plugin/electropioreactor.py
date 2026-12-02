@@ -94,6 +94,23 @@ def _pwm_channel_to_pin(pwm_channel: str) -> int:
         return PWM_TO_PIN[pwm_channel]
     return get_pwm_to_pin_map()[str(pwm_channel)]
 
+
+def _dot_pioreactor_path() -> Path:
+    """~/.pioreactor, as Pioreactor resolves it.
+
+    Jobs started from the UI get DOT_PIOREACTOR in their environment, but a
+    `pio run` from an SSH shell may not; 26.x resolves that through
+    pioreactor.paths.get_dot_pioreactor_path(), which defaults to
+    /home/pioreactor/.pioreactor.
+    """
+    if configured := os.environ.get("DOT_PIOREACTOR"):
+        return Path(configured)
+    try:
+        from pioreactor.paths import get_dot_pioreactor_path
+    except ImportError:
+        return Path("/home/pioreactor/.pioreactor")
+    return Path(get_dot_pioreactor_path())
+
 class ElectroPioreactor(BackgroundJob):
     """
     Single background job for electroPioreactors.
@@ -679,7 +696,11 @@ class ElectroPioreactor(BackgroundJob):
         # the base class still calls on_disconnected, so guard the attribute.
         pwm = getattr(self, "_pwm", None)
         if pwm is not None:
-            self._safe("close solenoid", pwm.change_duty_cycle, 0.0)
+            # On SIGTERM/SIGINT, Pioreactor 26.x's PWM runs its own exit handler
+            # first, which already drives the pin low and closes the PWM; a second
+            # change_duty_cycle would only log "PWM is closed".
+            if getattr(pwm, "is_cleaned_up", False) is not True:
+                self._safe("close solenoid", pwm.change_duty_cycle, 0.0)
             self._safe("clean up PWM", pwm.clean_up)
         self._safe("turn off LED", self._set_led, 0.0)
         self._safe("resume od_reading", self._resume_od_reading)
@@ -740,7 +761,7 @@ class ElectroPioreactor(BackgroundJob):
         # The web UI reads config.ini + config_<unit>.ini (e.g. config_pio01.ini).
         # The job process reads config.ini + unit_config.ini.
         # We must write to both so the Advanced form and the next job start stay in sync.
-        dot = Path(os.environ["DOT_PIOREACTOR"])
+        dot = _dot_pioreactor_path()
         return [dot / f"config_{self.unit}.ini", dot / "unit_config.ini"]
 
     def _atomic_write(self, path: Path, parser: configparser.ConfigParser) -> None:
