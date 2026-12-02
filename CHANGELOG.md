@@ -23,7 +23,12 @@ name 'PWM_TO_PIN' from 'pioreactor.hardware'`. 26.x replaced the `PWM_TO_PIN` co
 - The other Pioreactor APIs the plugin uses (`PWM`, `led_intensity`, `publish`, `QOS`,
   `JobState`, `BackgroundJob`, `config`/`ConfigParserMod`, `whoami`) were checked against
   26.13.0 and are unchanged.
-- Tests: `TestPwmPinLookup` (5 tests).
+- **Fix: electrolysis never started (LED D stayed at 0%, ~mV across the electrodes).**
+  `on_init_to_ready` calls `_begin_electrolysis_on`, whose `state != READY` guard returned
+  at once because the real `BackgroundJob` is still `INIT` during `on_init_to_ready` (the
+  test stub set `READY` in `__init__`, hiding it). The first ON phase now bypasses the
+  guard. Sparging was unaffected (its timer fires after `READY`).
+- Tests: `TestPwmPinLookup` (5 tests), `TestStartLightsLed` (1 test).
 
 ## v0.7.5 (unreleased) — 10 min Continuous Sparge
 

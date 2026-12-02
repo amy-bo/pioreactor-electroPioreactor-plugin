@@ -245,8 +245,10 @@ class ElectroPioreactor(BackgroundJob):
         self._pwm.start(0.0)
         # Electrolysis now CYCLES (ON for electrolysis_on_seconds, OFF for
         # electrolysis_off_seconds) rather than running continuously. Kick off
-        # the first ON phase immediately.
-        self._begin_electrolysis_on()
+        # the first ON phase immediately. The real BackgroundJob is still INIT
+        # here (it switches to READY only after on_init_to_ready returns), so the
+        # READY guard must be bypassed for this first call, or LED D never lights.
+        self._begin_electrolysis_on(starting=True)
         self._schedule_next_sparge()
 
     # ── settings setters ────────────────────────────────────────────────────
@@ -485,8 +487,8 @@ class ElectroPioreactor(BackgroundJob):
     # re-arming a 65 s OD pause every 60 s: od_reading was paused at job start
     # and never resumed.
 
-    def _begin_electrolysis_on(self) -> None:
-        if self.state != self.READY:
+    def _begin_electrolysis_on(self, starting: bool = False) -> None:
+        if self.state != self.READY and not starting:
             return
 
         # Only one ON/OFF chain may run: drop any pending phase timer before

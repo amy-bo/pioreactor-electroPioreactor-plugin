@@ -1241,3 +1241,16 @@ class TestPwmPinLookup:
         paths = job._config_paths()
         assert paths[-1].name == "unit_config.ini"
         assert str(paths[-1].parent).endswith(".pioreactor")
+
+
+class TestStartLightsLed:
+    def test_first_on_phase_lights_led_while_state_is_init(self):
+        """Real Pioreactor runs on_init_to_ready while state is still INIT; the
+        first ON phase must light the LED anyway (v0.7.0-v0.7.6 never did)."""
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            inst = ElectroPioreactor(unit="unit", experiment="exp", electrolysis_power=10.0)
+            inst.state = "init"
+            led_intensity.reset_mock()
+            inst.on_init_to_ready()
+        led_intensity.assert_any_call({"D": 10.0}, unit="unit", experiment="exp", pubsub_client=inst.pub_client)
+        assert inst._electrolysis_on
