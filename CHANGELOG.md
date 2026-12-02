@@ -1,5 +1,22 @@
 # electroPioreactor Plugin — Changelog
 
+## v0.7.6 (unreleased) — Pioreactor 26.13 compatibility
+
+**Fix: the job crashed at start on Pioreactor 26.13.0** with `ImportError: cannot import
+name 'PWM_TO_PIN' from 'pioreactor.hardware'`. 26.x replaced the `PWM_TO_PIN` constant with
+`pioreactor.hardware.get_pwm_to_pin_map()` (read from the layered
+`~/.pioreactor/hardware/.../pwm.yaml`). The solenoid pin is now looked up through
+`_pwm_channel_to_pin()`, which uses `get_pwm_to_pin_map()` when present and falls back to
+`PWM_TO_PIN` on older Pioreactor versions.
+
+- `on_disconnected` no longer raises `AttributeError: ... no attribute '_pwm'` when
+  `__init__` failed before the solenoid PWM was created; the LED-off and OD-resume steps
+  still run.
+- The other Pioreactor APIs the plugin uses (`PWM`, `led_intensity`, `publish`, `QOS`,
+  `JobState`, `BackgroundJob`, `config`/`ConfigParserMod`, `whoami`) were checked against
+  26.13.0 and are unchanged.
+- Tests: `TestPwmPinLookup` (3 tests).
+
 ## v0.7.5 (unreleased) — 10 min Continuous Sparge
 
 **New setting: 10 min Continuous Sparge** (`continuous_sparge`, boolean, settable,

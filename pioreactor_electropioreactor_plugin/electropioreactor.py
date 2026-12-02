@@ -20,7 +20,7 @@ from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
 
 __plugin_summary__ = "Electrolysis and CO₂ sparging control for electroPioreactors"
-__plugin_version__ = "0.7.5"
+__plugin_version__ = "0.7.6"
 __plugin_name__ = "electroPioreactor"
 __plugin_author__ = "Martin Currie"
 __plugin_homepage__ = "https://github.com/amy-bo/pioreactor-electroPioreactor-plugin"
@@ -76,6 +76,23 @@ def od_pause_window_seconds(on_seconds: float, pause_after_seconds: float) -> fl
     """
     return max(0.0, float(on_seconds) + float(pause_after_seconds))
 
+
+
+def _pwm_channel_to_pin(pwm_channel: str) -> int:
+    """GPIO pin for a configured PWM channel, across Pioreactor versions.
+
+    Pioreactor 26.x replaced the module constant ``pioreactor.hardware.PWM_TO_PIN``
+    with ``get_pwm_to_pin_map()`` (read from ~/.pioreactor/hardware/.../pwm.yaml).
+    Imported here, not at module level: both resolve hardware config lazily via
+    the DOT_PIOREACTOR env var.
+    """
+    try:
+        from pioreactor.hardware import get_pwm_to_pin_map
+    except ImportError:
+        from pioreactor.hardware import PWM_TO_PIN  # Pioreactor < 26
+
+        return PWM_TO_PIN[pwm_channel]
+    return get_pwm_to_pin_map()[str(pwm_channel)]
 
 class ElectroPioreactor(BackgroundJob):
     """
@@ -194,10 +211,8 @@ class ElectroPioreactor(BackgroundJob):
         )
 
         pwm_channel = config.get("PWM_reverse", "relay")
-        # Deferred: PWM_TO_PIN is a lazy resolver that touches DOT_PIOREACTOR env var.
-        from pioreactor.hardware import PWM_TO_PIN
         self._pwm = PWM(
-            PWM_TO_PIN[pwm_channel],
+            _pwm_channel_to_pin(pwm_channel),
             hz=16,
             unit=unit,
             experiment=experiment,
@@ -660,8 +675,12 @@ class ElectroPioreactor(BackgroundJob):
         self._electrolysis_on = False
         self.continuous_sparge = False
         self._safe("cancel timers", self._cancel_timers)
-        self._safe("close solenoid", self._pwm.change_duty_cycle, 0.0)
-        self._safe("clean up PWM", self._pwm.clean_up)
+        # __init__ can fail before self._pwm exists (e.g. a PWM pin lookup error);
+        # the base class still calls on_disconnected, so guard the attribute.
+        pwm = getattr(self, "_pwm", None)
+        if pwm is not None:
+            self._safe("close solenoid", pwm.change_duty_cycle, 0.0)
+            self._safe("clean up PWM", pwm.clean_up)
         self._safe("turn off LED", self._set_led, 0.0)
         self._safe("resume od_reading", self._resume_od_reading)
 
