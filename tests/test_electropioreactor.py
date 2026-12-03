@@ -1191,3 +1191,66 @@ class TestContinuousSparge:
         cp = configparser.ConfigParser()
         cp.read(pathlib.Path(pkg.__file__).parent / "additional_config.ini")
         assert cp["electropioreactor.config"]["continuous_sparge_max_seconds"] == "600.0"
+
+
+# ── Pioreactor 26.x hardware API (v0.7.6) ────────────────────────────────────
+
+class TestPwmPinLookup:
+    """26.x removed pioreactor.hardware.PWM_TO_PIN in favour of get_pwm_to_pin_map()."""
+
+    def test_new_api_used_when_present(self):
+        import pioreactor.hardware as hw
+        from pioreactor_electropioreactor_plugin.electropioreactor import _pwm_channel_to_pin
+
+        hw.get_pwm_to_pin_map = MagicMock(return_value={"4": 99})
+        try:
+            assert _pwm_channel_to_pin("4") == 99
+        finally:
+            del hw.get_pwm_to_pin_map
+
+    def test_falls_back_to_pwm_to_pin_on_older_pioreactor(self):
+        import pioreactor.hardware as hw
+        from pioreactor_electropioreactor_plugin.electropioreactor import _pwm_channel_to_pin
+
+        assert not hasattr(hw, "get_pwm_to_pin_map")
+        assert _pwm_channel_to_pin("4") == 12
+
+    def test_on_disconnected_safe_when_pwm_never_created(self):
+        # Mirrors the 26.13.0 crash: __init__ raised before self._pwm was set,
+        # and the base class then called on_disconnected.
+        inst = ElectroPioreactor.__new__(ElectroPioreactor)
+        inst.logger = MagicMock()
+        inst._safe = ElectroPioreactor._safe.__get__(inst)
+        with patch.object(ElectroPioreactor, "_set_led"), \
+             patch.object(ElectroPioreactor, "_resume_od_reading"), \
+             patch.object(ElectroPioreactor, "_cancel_timers"):
+            inst.on_disconnected()  # must not raise AttributeError
+        inst.logger.warning.assert_not_called()
+
+    def test_disconnect_skips_close_when_pwm_already_cleaned_up(self, job):
+        # 26.x PWM cleans itself up on SIGTERM/SIGINT before on_disconnected runs.
+        job._pwm.is_cleaned_up = True
+        job.on_disconnected()
+        job._pwm.change_duty_cycle.assert_not_called()
+        job._pwm.clean_up.assert_called_once()
+
+    def test_config_paths_without_dot_pioreactor_env(self, job, monkeypatch):
+        # A `pio run` from an SSH shell has no DOT_PIOREACTOR; this used to raise
+        # KeyError in on_init_to_ready, so the cycle never started.
+        monkeypatch.delenv("DOT_PIOREACTOR", raising=False)
+        paths = job._config_paths()
+        assert paths[-1].name == "unit_config.ini"
+        assert str(paths[-1].parent).endswith(".pioreactor")
+
+
+class TestStartLightsLed:
+    def test_first_on_phase_lights_led_while_state_is_init(self):
+        """Real Pioreactor runs on_init_to_ready while state is still INIT; the
+        first ON phase must light the LED anyway (v0.7.0-v0.7.6 never did)."""
+        with patch("threading.Timer", side_effect=lambda *a, **kw: MagicMock()):
+            inst = ElectroPioreactor(unit="unit", experiment="exp", electrolysis_power=10.0)
+            inst.state = "init"
+            led_intensity.reset_mock()
+            inst.on_init_to_ready()
+        led_intensity.assert_any_call({"D": 10.0}, unit="unit", experiment="exp", pubsub_client=inst.pub_client)
+        assert inst._electrolysis_on

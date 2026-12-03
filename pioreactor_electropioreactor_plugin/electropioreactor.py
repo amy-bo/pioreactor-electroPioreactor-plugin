@@ -20,7 +20,7 @@ from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
 
 __plugin_summary__ = "Electrolysis and CO₂ sparging control for electroPioreactors"
-__plugin_version__ = "0.7.5"
+__plugin_version__ = "0.7.6"
 __plugin_name__ = "electroPioreactor"
 __plugin_author__ = "Martin Currie"
 __plugin_homepage__ = "https://github.com/amy-bo/pioreactor-electroPioreactor-plugin"
@@ -76,6 +76,40 @@ def od_pause_window_seconds(on_seconds: float, pause_after_seconds: float) -> fl
     """
     return max(0.0, float(on_seconds) + float(pause_after_seconds))
 
+
+
+def _pwm_channel_to_pin(pwm_channel: str) -> int:
+    """GPIO pin for a configured PWM channel, across Pioreactor versions.
+
+    Pioreactor 26.x replaced the module constant ``pioreactor.hardware.PWM_TO_PIN``
+    with ``get_pwm_to_pin_map()`` (read from ~/.pioreactor/hardware/.../pwm.yaml).
+    Imported here, not at module level: both resolve hardware config lazily via
+    the DOT_PIOREACTOR env var.
+    """
+    try:
+        from pioreactor.hardware import get_pwm_to_pin_map
+    except ImportError:
+        from pioreactor.hardware import PWM_TO_PIN  # Pioreactor < 26
+
+        return PWM_TO_PIN[pwm_channel]
+    return get_pwm_to_pin_map()[str(pwm_channel)]
+
+
+def _dot_pioreactor_path() -> Path:
+    """~/.pioreactor, as Pioreactor resolves it.
+
+    Jobs started from the UI get DOT_PIOREACTOR in their environment, but a
+    `pio run` from an SSH shell may not; 26.x resolves that through
+    pioreactor.paths.get_dot_pioreactor_path(), which defaults to
+    /home/pioreactor/.pioreactor.
+    """
+    if configured := os.environ.get("DOT_PIOREACTOR"):
+        return Path(configured)
+    try:
+        from pioreactor.paths import get_dot_pioreactor_path
+    except ImportError:
+        return Path("/home/pioreactor/.pioreactor")
+    return Path(get_dot_pioreactor_path())
 
 class ElectroPioreactor(BackgroundJob):
     """
@@ -194,10 +228,8 @@ class ElectroPioreactor(BackgroundJob):
         )
 
         pwm_channel = config.get("PWM_reverse", "relay")
-        # Deferred: PWM_TO_PIN is a lazy resolver that touches DOT_PIOREACTOR env var.
-        from pioreactor.hardware import PWM_TO_PIN
         self._pwm = PWM(
-            PWM_TO_PIN[pwm_channel],
+            _pwm_channel_to_pin(pwm_channel),
             hz=16,
             unit=unit,
             experiment=experiment,
@@ -213,8 +245,10 @@ class ElectroPioreactor(BackgroundJob):
         self._pwm.start(0.0)
         # Electrolysis now CYCLES (ON for electrolysis_on_seconds, OFF for
         # electrolysis_off_seconds) rather than running continuously. Kick off
-        # the first ON phase immediately.
-        self._begin_electrolysis_on()
+        # the first ON phase immediately. The real BackgroundJob is still INIT
+        # here (it switches to READY only after on_init_to_ready returns), so the
+        # READY guard must be bypassed for this first call, or LED D never lights.
+        self._begin_electrolysis_on(starting=True)
         self._schedule_next_sparge()
 
     # ── settings setters ────────────────────────────────────────────────────
@@ -453,8 +487,8 @@ class ElectroPioreactor(BackgroundJob):
     # re-arming a 65 s OD pause every 60 s: od_reading was paused at job start
     # and never resumed.
 
-    def _begin_electrolysis_on(self) -> None:
-        if self.state != self.READY:
+    def _begin_electrolysis_on(self, starting: bool = False) -> None:
+        if self.state != self.READY and not starting:
             return
 
         # Only one ON/OFF chain may run: drop any pending phase timer before
@@ -660,8 +694,16 @@ class ElectroPioreactor(BackgroundJob):
         self._electrolysis_on = False
         self.continuous_sparge = False
         self._safe("cancel timers", self._cancel_timers)
-        self._safe("close solenoid", self._pwm.change_duty_cycle, 0.0)
-        self._safe("clean up PWM", self._pwm.clean_up)
+        # __init__ can fail before self._pwm exists (e.g. a PWM pin lookup error);
+        # the base class still calls on_disconnected, so guard the attribute.
+        pwm = getattr(self, "_pwm", None)
+        if pwm is not None:
+            # On SIGTERM/SIGINT, Pioreactor 26.x's PWM runs its own exit handler
+            # first, which already drives the pin low and closes the PWM; a second
+            # change_duty_cycle would only log "PWM is closed".
+            if getattr(pwm, "is_cleaned_up", False) is not True:
+                self._safe("close solenoid", pwm.change_duty_cycle, 0.0)
+            self._safe("clean up PWM", pwm.clean_up)
         self._safe("turn off LED", self._set_led, 0.0)
         self._safe("resume od_reading", self._resume_od_reading)
 
@@ -721,7 +763,7 @@ class ElectroPioreactor(BackgroundJob):
         # The web UI reads config.ini + config_<unit>.ini (e.g. config_pio01.ini).
         # The job process reads config.ini + unit_config.ini.
         # We must write to both so the Advanced form and the next job start stay in sync.
-        dot = Path(os.environ["DOT_PIOREACTOR"])
+        dot = _dot_pioreactor_path()
         return [dot / f"config_{self.unit}.ini", dot / "unit_config.ini"]
 
     def _atomic_write(self, path: Path, parser: configparser.ConfigParser) -> None:
